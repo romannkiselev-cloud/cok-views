@@ -1651,13 +1651,17 @@ function renderSber() {
   $("sberBtn").disabled = sber.busy; $("sberBtn").textContent = sber.busy ? "Проверяю…" : "Открыть";
   if (!D) { if (!sber.busy) setTimeout(() => { const i = $("sberPass"); if (i && tab === "sber") i.focus(); }, 0); return; }
   if (Date.now() - sber.at > 5 * 60 * 1000 && sber.pass) fetchSber(sber.pass); // тихо обновляем раз в 5 минут
-  const P = D.prices, MS = sberMonths(D);
+  const P = D.prices, PT = D.paidTo || "9999-12-31", PTm = PT.slice(0, 7), MS = sberMonths(D);
+  const paidDay = +PT.slice(8), paidName = longDate(PT);
+  const monthEnd = m => { const d = pDate(m + "-01"); d.setUTCMonth(d.getUTCMonth() + 1); d.setUTCDate(0); return d.toISOString().slice(0, 10); };
+  const monthNote = m => m > PTm ? "без оплаты" : m === PTm && PT < monthEnd(m) ? "оплата по " + paidDay + "-е" : "";
   const sumReg = r => r ? r["1-6"] * P["1-6"] + r["7-11"] * P["7-11"] : 0;
   const monthSum = M => Object.values(M.reg).reduce((a, r) => a + sumReg(r), 0);
   if (sber.month !== "all" && !MS.some(m => m.month === sber.month)) sber.month = "all";
   const allSum = MS.reduce((a, M) => a + monthSum(M), 0);
   $("sberMonths").innerHTML = "<button type='button' class='mtab' data-m='all' aria-pressed='" + (sber.month === "all") + "'><b>Всё время</b><span>≈ " + rub(allSum) + "</span></button>" +
-    MS.map(M => "<button type='button' class='mtab' data-m='" + M.month + "' aria-pressed='" + (M.month === sber.month) + "'><b>" + MONTHS_N[+M.month.slice(5) - 1] + "</b><span>≈ " + rub(monthSum(M)) + (M.est ? " · оценка" : "") + "</span></button>").join("");
+    MS.map(M => { const note = monthNote(M.month);
+      return "<button type='button' class='mtab' data-m='" + M.month + "' aria-pressed='" + (M.month === sber.month) + "'><b>" + MONTHS_N[+M.month.slice(5) - 1] + "</b><span>" + (M.month > PTm ? note : "≈ " + rub(monthSum(M)) + (M.est ? " · оценка" : "") + (note ? " · " + note : "")) + "</span></button>"; }).join("");
   // цифры по регионам за выбранный период
   const inP = k => sber.month === "all" || k.slice(0, 7) === sber.month;
   const views = {}, stu = {}, sum = {};
@@ -1671,14 +1675,16 @@ function renderSber() {
   const rows = names.map(n => ({ id: n, name: n, tb: tbOf[n] || "—", views: views[n] || 0, students: noStu ? null : (stu[n] || 0), sum: sum[n] || 0 }));
   const q = ($("sberSearch").value || "").trim().toLowerCase(), match = r => !q || r.name.toLowerCase().includes(q);
   const tot = rows.reduce((a, r) => ({ views: a.views + r.views, students: a.students + (r.students || 0), sum: a.sum + r.sum }), { views: 0, students: 0, sum: 0 });
+  const unpaid = sber.month !== "all" && sber.month > PTm;
   const stuCell = v => v == null ? "<span class='na2'>—</span>" : fmt(v), rubCell = v => v ? "≈ " + rub(v) : "<span class='na2'>—</span>";
   const per = sber.month === "all" ? "за всё время" : "за " + MONTHS_N[+sber.month.slice(5) - 1].toLowerCase();
   $("sberTitle").textContent = "По ГОСБ " + per;
-  $("sberInfo").innerHTML = "<p><b>Просмотры</b> — пары «ученик — урок», как на остальных вкладках (с сентября).</p>" +
+  $("sberInfo").innerHTML = "<p><b>Оплата по проекту — по " + paidName + " включительно:</b> в примерную сумму выплаты идут только уроки по эту дату. Просмотры и ученики — за весь выбранный период.</p>" +
+    "<p><b>Просмотры</b> — пары «ученик — урок», как на остальных вкладках (с сентября).</p>" +
     "<p><b>Ученики</b> — новые ученики по дате первого входа, с " + longDate(LIVE_START) + "; за сентябрь учеников не считали.</p>" +
     "<p><b>Примерная сумма выплаты</b> — наш расчёт, как на вкладке «Биллинг»: " + rub(P["1-6"]) + " за урок 1–6 классов и " + rub(P["7-11"]) + " за урок 7–11 классов; до ноября — по старым правилам, с ноября — по новым (от 30% длительности урока до нормы СанПиН, баллов больше 30). Сентябрь — оценка по доле попадания в биллинг за октябрь. Окончательно засчитывает «Моя школа».</p>" +
     "<p><b>ГОСБ</b> — территориальный банк Сбера по файлу «ТБ_Госбы_Сбер»; нажмите на строку банка, чтобы увидеть его регионы. Московская область пока одной строкой.</p>";
-  const foot = "<tr><td class='name'>Итого</td><td class='r'>" + names.length + "</td><td class='r'>" + fmt(tot.views) + "</td><td class='r'>" + (noStu ? "—" : fmt(tot.students)) + "</td><td class='r'>" + rubCell(tot.sum) + "</td></tr>";
+  const foot = "<tr><td class='name'>Итого</td><td class='r'>" + names.length + "</td><td class='r'>" + fmt(tot.views) + "</td><td class='r'>" + (noStu ? "—" : fmt(tot.students)) + "</td><td class='r'>" + (unpaid ? "<span class='na2'>не оплачивается</span>" : rubCell(tot.sum)) + "</td></tr>";
   // по ГОСБ: строка банка, по нажатию — его регионы
   const banks = {};
   for (const r of rows) { const b = banks[r.tb] || (banks[r.tb] = { id: r.tb, name: r.tb === "—" ? "Без ГОСБ" : r.tb, full: r.tb === "—" ? "" : (D.tbNames[r.tb] || ""), regions: [], views: 0, students: noStu ? null : 0, sum: 0 });

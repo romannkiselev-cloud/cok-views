@@ -72,6 +72,9 @@ const SBER_TB = {
   'ЦЧБ': [31, 36, 46, 48, 57, 68, 81],
   'ЮЗБ': [1, 5, 6, 7, 8, 9, 15, 20, 23, 26, 61, 80, 82, 84, 85, 92]
 };
+// Оплата по проекту закончилась 15 ноября: в сумму идут уроки по эту дату включительно. Дату можно поменять
+// без правки кода — свойством скрипта SBER_PAID_TO (ГГГГ-ММ-ДД).
+const SBER_PAID_TO = '2026-11-15';
 const SBER_TB_NAMES = { 'ББ': 'Байкальский банк', 'ВВБ': 'Волго-Вятский банк', 'ДВБ': 'Дальневосточный банк', 'МБ': 'Московский банк',
   'ПВБ': 'Поволжский банк', 'СЗБ': 'Северо-Западный банк', 'СИБ': 'Сибирский банк', 'СРБ': 'Среднерусский банк', 'УБ': 'Уральский банк',
   'ЦЧБ': 'Центрально-Черноземный банк', 'ЮЗБ': 'Юго-Западный банк' };
@@ -685,12 +688,14 @@ function billingView_(state) {
 
 /** Ответ вкладке «СБЕР»: засчитанные уроки по месяцам и регионам (наш расчёт), цены и привязка регионов к ГОСБ. */
 function sberView_(state) {
+  const paidTo = PropertiesService.getScriptProperties().getProperty('SBER_PAID_TO') || SBER_PAID_TO;
   const keys = Object.keys(state.days || {}).filter(function (k) { return k >= START_DATE; }).sort();
   const months = {};
   keys.forEach(function (k) {
     const d = state.days[k], m = k.slice(0, 7);
     const mo = months[m] || (months[m] = { month: m, from: k, to: k, rules: m >= BILL_NEW_FROM.slice(0, 7) ? 'new' : 'old', lessons: { '1-6': 0, '7-11': 0 }, byRegion: {}, daysWithoutData: 0 });
     mo.to = k;
+    if (k > paidTo) return;                               // после окончания оплаты уроки в сумму не идут
     if (!d.bill) { mo.daysWithoutData++; return; }
     mo.lessons['1-6'] += d.bill['1-6'] || 0; mo.lessons['7-11'] += d.bill['7-11'] || 0;
     Object.keys(d.bR || {}).forEach(function (x) {
@@ -701,7 +706,7 @@ function sberView_(state) {
   const tb = {};
   Object.keys(SBER_TB).forEach(function (b) { SBER_TB[b].forEach(function (c) { tb[c] = b; }); });
   return { version: 1, generatedAt: new Date().toISOString(), updatedAt: state.updatedAt || null, prices: BILL_PRICES,
-    rulesNewFrom: BILL_NEW_FROM, tb: tb, tbNames: SBER_TB_NAMES, months: Object.keys(months).sort().map(function (m) { return months[m]; }) };
+    rulesNewFrom: BILL_NEW_FROM, paidTo: paidTo, tb: tb, tbNames: SBER_TB_NAMES, months: Object.keys(months).sort().map(function (m) { return months[m]; }) };
 }
 
 /**
