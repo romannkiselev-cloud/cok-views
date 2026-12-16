@@ -55,6 +55,26 @@ const BILL_SANPIN = function (grade) { return grade <= 2 ? 20 : grade <= 4 ? 25 
 // Папка Google Диска с файлами «Моей школы» (предварительный и окончательный биллинг) и файлом длительностей уроков —
 // её ID хранится в свойствах скрипта под именем BILLING_FOLDER_ID (в открытый репозиторий не попадает).
 const BILL_MAX_FAILS = 10;                         // после стольких неверных паролей вход закрывается на 15 минут
+
+// ---------- Вкладка «СБЕР» (свой пароль — свойство скрипта SBER_PASSWORD) ----------
+// Отдаёт только наш расчёт биллинга по регионам и месяцам (без биллинга «Моей школы») и привязку регионов
+// к территориальным банкам Сбера (ГОСБ) — из файла «ТБ_Госбы_Сбер». Московская область пока одной строкой.
+const SBER_TB = {
+  'ББ':  [3, 14, 38, 75],
+  'ВВБ': [12, 13, 16, 18, 21, 33, 43, 52, 59],
+  'ДВБ': [25, 27, 28, 41, 49, 65, 79, 87],
+  'МБ':  [77],
+  'ПВБ': [30, 34, 56, 58, 63, 64, 73],
+  'СЗБ': [10, 11, 29, 35, 39, 47, 51, 53, 60, 78, 83],
+  'СИБ': [4, 17, 19, 22, 24, 42, 54, 55, 70],
+  'СРБ': [32, 37, 40, 44, 50, 62, 67, 69, 71, 76],
+  'УБ':  [2, 45, 66, 72, 74, 86, 89],
+  'ЦЧБ': [31, 36, 46, 48, 57, 68, 81],
+  'ЮЗБ': [1, 5, 6, 7, 8, 9, 15, 20, 23, 26, 61, 80, 82, 84, 85, 92]
+};
+const SBER_TB_NAMES = { 'ББ': 'Байкальский банк', 'ВВБ': 'Волго-Вятский банк', 'ДВБ': 'Дальневосточный банк', 'МБ': 'Московский банк',
+  'ПВБ': 'Поволжский банк', 'СЗБ': 'Северо-Западный банк', 'СИБ': 'Сибирский банк', 'СРБ': 'Среднерусский банк', 'УБ': 'Уральский банк',
+  'ЦЧБ': 'Центрально-Черноземный банк', 'ЮЗБ': 'Юго-Западный банк' };
 // Класс курса (courseProviderId → класс)
 const COURSE_GRADES = {
   '11215': 11, '11217': 11, '11218': 11, '11253': 9, '11254': 8, '11255': 1, '11257': 2, '11258': 3, '11260': 4,
@@ -663,26 +683,48 @@ function billingView_(state) {
     msh: msh, mshErrors: state.billErrors || [], mshFolder: !!PropertiesService.getScriptProperties().getProperty('BILLING_FOLDER_ID') };
 }
 
+/** Ответ вкладке «СБЕР»: засчитанные уроки по месяцам и регионам (наш расчёт), цены и привязка регионов к ГОСБ. */
+function sberView_(state) {
+  const keys = Object.keys(state.days || {}).filter(function (k) { return k >= START_DATE; }).sort();
+  const months = {};
+  keys.forEach(function (k) {
+    const d = state.days[k], m = k.slice(0, 7);
+    const mo = months[m] || (months[m] = { month: m, from: k, to: k, rules: m >= BILL_NEW_FROM.slice(0, 7) ? 'new' : 'old', lessons: { '1-6': 0, '7-11': 0 }, byRegion: {}, daysWithoutData: 0 });
+    mo.to = k;
+    if (!d.bill) { mo.daysWithoutData++; return; }
+    mo.lessons['1-6'] += d.bill['1-6'] || 0; mo.lessons['7-11'] += d.bill['7-11'] || 0;
+    Object.keys(d.bR || {}).forEach(function (x) {
+      const p = x.indexOf('|'), c = x.slice(0, p), r = mo.byRegion[c] || (mo.byRegion[c] = { '1-6': 0, '7-11': 0 });
+      r[x.slice(p + 1)] += d.bR[x];
+    });
+  });
+  const tb = {};
+  Object.keys(SBER_TB).forEach(function (b) { SBER_TB[b].forEach(function (c) { tb[c] = b; }); });
+  return { version: 1, generatedAt: new Date().toISOString(), updatedAt: state.updatedAt || null, prices: BILL_PRICES,
+    rulesNewFrom: BILL_NEW_FROM, tb: tb, tbNames: SBER_TB_NAMES, months: Object.keys(months).sort().map(function (m) { return months[m]; }) };
+}
+
 /**
  * Вкладка «Биллинг» обращается сюда POST-запросом с паролем. Пароль сверяется со свойством
- * скрипта BILLING_PASSWORD; после BILL_MAX_FAILS неверных попыток вход закрывается на 15 минут.
+ * скрипта BILLING_PASSWORD (вкладка «СБЕР» — с scope: 'sber' и паролем SBER_PASSWORD); после BILL_MAX_FAILS неверных попыток вход закрывается на 15 минут.
  */
 function doPost(e) {
   let body = {};
   try { body = JSON.parse((e && e.postData && e.postData.contents) || '{}'); } catch (_) { body = {}; }
-  const cache = CacheService.getScriptCache();
-  const fails = parseInt(cache.get('bill_fails') || '0', 10);
+  const sber = body.scope === 'sber';                   // вкладка «СБЕР» — свой пароль и свой счётчик ошибок
+  const cache = CacheService.getScriptCache(), failKey = sber ? 'sber_fails' : 'bill_fails';
+  const fails = parseInt(cache.get(failKey) || '0', 10);
   if (fails >= BILL_MAX_FAILS) return json_(JSON.stringify({ error: 'Слишком много неверных попыток. Попробуйте через 15 минут.', locked: true }));
-  const pass = PropertiesService.getScriptProperties().getProperty('BILLING_PASSWORD');
-  if (!pass) return json_(JSON.stringify({ error: 'Пароль для биллинга ещё не задан в свойствах скрипта.' }));
+  const pass = PropertiesService.getScriptProperties().getProperty(sber ? 'SBER_PASSWORD' : 'BILLING_PASSWORD');
+  if (!pass) return json_(JSON.stringify({ error: sber ? 'Пароль для вкладки «СБЕР» ещё не задан в свойствах скрипта (SBER_PASSWORD).' : 'Пароль для биллинга ещё не задан в свойствах скрипта.' }));
   if (String(body.password || '') !== pass) {
-    cache.put('bill_fails', String(fails + 1), 900);
+    cache.put(failKey, String(fails + 1), 900);
     Utilities.sleep(800);
     return json_(JSON.stringify({ error: 'Неверный пароль.', denied: true }));
   }
   try {
     const st = loadState_(DriveApp.getFolderById(FOLDER_ID));
-    return json_(JSON.stringify(billingView_(st.state)));
+    return json_(JSON.stringify(sber ? sberView_(st.state) : billingView_(st.state)));
   } catch (err) {
     return json_(JSON.stringify({ error: String((err && err.message) || err) }));
   }

@@ -91,6 +91,14 @@ h1 { font-family: var(--font-display); font-weight: 600; font-size: clamp(22px, 
 .bb-head { align-items: center; margin-bottom: 12px; }
 .bb-ctl { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
 @media (min-width: 640px) { .bb-ctl { flex-wrap: nowrap; } .bb-ctl .regsearch { width: 240px; } }
+#sberTable tfoot td { font-weight: 600; border-top: 1px solid var(--line); border-bottom: 0; padding-top: 10px; }
+#sberTable tr.tb td.name { font-weight: 600; }
+#sberTable tr.tb .tbn { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+#sberTable tr.tb .car { display: inline-block; width: 14px; color: var(--muted); transition: transform .15s; }
+#sberTable tr.tb[aria-expanded="true"] .car { transform: rotate(90deg); }
+#sberTable tr.sub td { background: var(--surface); }
+#sberTable tr.sub td.name { padding-left: 34px; }
+#sberTable td.na2 { color: var(--muted); }
 #bbTable tfoot td { font-weight: 600; border-top: 1px solid var(--line); border-bottom: 0; padding-top: 10px; }
 #bbTable td.sum { font-weight: 600; }
 .regsearch { font: inherit; font-size: 14px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; width: min(280px, 100%); }
@@ -272,6 +280,7 @@ td.peak b { font-weight: 600; }
     <a href="#regions" data-tab="regions">Регионы</a>
     <a href="#courses" data-tab="courses">Курсы</a>
     <a href="#billing" data-tab="billing">Биллинг</a>
+    <a href="#sber" data-tab="sber">СБЕР</a>
   </nav>
 
   <div id="status" aria-live="polite" hidden></div>
@@ -440,6 +449,33 @@ td.peak b { font-weight: 600; }
           </div>
         </div>
         <div class="scroll" id="bbTable"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- ===== СБЕР (свой пароль; суммы приходят от скрипта Google только после проверки пароля) ===== -->
+  <section class="page" id="p-sber" hidden>
+    <section class="panel lockbox" id="sberLock">
+      <h2>Вкладка закрыта паролем</h2>
+      <p>Суммы не хранятся на сайте: скрипт отдаёт их только после проверки пароля.</p>
+      <form id="sberForm" autocomplete="on">
+        <input type="password" id="sberPass" name="password" autocomplete="current-password" placeholder="Пароль" aria-label="Пароль" required>
+        <button class="btn" type="submit" id="sberBtn">Открыть</button>
+      </form>
+      <div class="err" id="sberErr" role="alert" hidden></div>
+    </section>
+    <div id="sberBody" hidden>
+      <div class="mbar" role="group" aria-label="Период" style="margin:0 0 14px">
+        <div class="mtabs" id="sberMonths"></div>
+      </div>
+      <section class="panel">
+        <div class="panel-head bb-head">
+          <h2 class="with-info" style="margin:0 !important"><span id="sberTitle">По ГОСБ</span> <span class="info" tabindex="0" role="button" aria-label="Как считается">i<span class="info-pop info-wide" role="tooltip" id="sberInfo"></span></span></h2>
+          <div class="bb-ctl">
+            <input type="search" id="sberSearch" class="regsearch" placeholder="Найти регион" aria-label="Поиск региона">
+          </div>
+        </div>
+        <div class="scroll" id="sberTable"></div>
       </section>
     </div>
   </section>
@@ -1572,7 +1608,103 @@ $("billNav").addEventListener("click", e => {
   if (MS[i]) { bill.month = MS[i].month; renderBilling(); } });
 
 // ---------- Вкладки и общий рендер ----------
-const TABS = ["overview", "regions", "courses", "billing"];
+// ---------- СБЕР ----------
+// Свой пароль (SBER_PASSWORD в свойствах скрипта). Скрипт отдаёт только наш расчёт биллинга по регионам и месяцам
+// и привязку регионов к ГОСБ; просмотры и ученики берутся из открытых данных дашборда.
+const sber = { pass: null, data: null, at: 0, busy: false, err: "", month: "all", open: new Set(), st: { sort: "sum", dir: -1 } };
+async function fetchSber(pass) {
+  if (sber.busy) return; sber.busy = true; sber.err = ""; if (tab === "sber") renderSber();
+  try {
+    const res = await fetch(API_URL, { method: "POST", body: JSON.stringify({ password: pass, scope: "sber" }), cache: "no-store" });
+    if (!res.ok) throw new Error("скрипт ответил с ошибкой " + res.status);
+    const j = await res.json();
+    if (j.error) { if (j.denied || j.locked) { sber.pass = null; sber.data = null; } sber.err = j.error; return; }
+    if (!j.tb) throw new Error("скрипт Google ещё не обновлён под вкладку «СБЕР»");
+    sber.pass = pass; sber.data = j; sber.at = Date.now(); $("sberPass").value = "";
+  } catch (e) {
+    sber.err = "Не удалось получить данные: " + ((e && e.message) || e) + ".";
+  } finally { sber.busy = false; if (tab === "sber") renderSber(); }
+}
+// Месяцы с засчитанными уроками по регионам (имя региона → { "1-6", "7-11" }); сентябрь — оценка, как на вкладке «Биллинг»
+function sberMonths(D) {
+  const out = [];
+  for (const M of billMonths(D)) {
+    if (M.empty) continue;
+    const reg = {};
+    const add2 = (n, band, v) => { const r = reg[n] || (reg[n] = { "1-6": 0, "7-11": 0 }); r[band] += v; };
+    if (M.est) { // сентябрь: пары «ученик — урок» по регионам из frozen.json × доля попадания в биллинг за октябрь
+      for (const k in (F && F.ls) || {}) { if (k.slice(0, 7) !== M.month) continue; const ls = F.ls[k];
+        for (const pk in ls) { const p = pk.indexOf("|"), g = gradeOf(lessonCourseOf(pk.slice(0, p))); if (!g) continue;
+          const band = g <= 6 ? "1-6" : "7-11", code = pk.slice(p + 1, pk.indexOf(":", p));
+          add2(regionName(code), band, ls[pk] * M.est.share[band]); } }
+    } else {
+      for (const c in M.byRegion || {}) for (const band of ["1-6", "7-11"]) add2(c === "?" ? "Регион не указан" : regionName(c), band, M.byRegion[c][band] || 0);
+    }
+    out.push({ month: M.month, est: M.est, rules: M.rules, reg });
+  }
+  return out;
+}
+function renderSber() {
+  const D = sber.data;
+  $("sberLock").hidden = !!D; $("sberBody").hidden = !D;
+  $("sberErr").textContent = sber.err; $("sberErr").hidden = !sber.err;
+  $("sberBtn").disabled = sber.busy; $("sberBtn").textContent = sber.busy ? "Проверяю…" : "Открыть";
+  if (!D) { if (!sber.busy) setTimeout(() => { const i = $("sberPass"); if (i && tab === "sber") i.focus(); }, 0); return; }
+  if (Date.now() - sber.at > 5 * 60 * 1000 && sber.pass) fetchSber(sber.pass); // тихо обновляем раз в 5 минут
+  const P = D.prices, MS = sberMonths(D);
+  const sumReg = r => r ? r["1-6"] * P["1-6"] + r["7-11"] * P["7-11"] : 0;
+  const monthSum = M => Object.values(M.reg).reduce((a, r) => a + sumReg(r), 0);
+  if (sber.month !== "all" && !MS.some(m => m.month === sber.month)) sber.month = "all";
+  const allSum = MS.reduce((a, M) => a + monthSum(M), 0);
+  $("sberMonths").innerHTML = "<button type='button' class='mtab' data-m='all' aria-pressed='" + (sber.month === "all") + "'><b>Всё время</b><span>≈ " + rub(allSum) + "</span></button>" +
+    MS.map(M => "<button type='button' class='mtab' data-m='" + M.month + "' aria-pressed='" + (M.month === sber.month) + "'><b>" + MONTHS_N[+M.month.slice(5) - 1] + "</b><span>≈ " + rub(monthSum(M)) + (M.est ? " · оценка" : "") + "</span></button>").join("");
+  // цифры по регионам за выбранный период
+  const inP = k => sber.month === "all" || k.slice(0, 7) === sber.month;
+  const views = {}, stu = {}, sum = {};
+  for (const k of X.keys) { if (!inP(k)) continue; const r = X.days[k].regions || {}; for (const c in r) add(views, regionName(c), r[c]); }
+  if (X.hasS) for (const k of X.keys) { if (!inP(k)) continue; const u = J.u1[k]; if (!u) continue; for (const si in u) add(stu, X.regOfSchool[si] || "Регион не указан", u[si]); }
+  for (const M of MS) { if (sber.month !== "all" && M.month !== sber.month) continue; for (const n in M.reg) add(sum, n, sumReg(M.reg[n])); }
+  const noStu = !X.hasS || (sber.month !== "all" && sber.month < LIVE_START.slice(0, 7)); // учеников считаем с 6 октября
+  const tbOf = {}; for (const c in D.tb) tbOf[regionName(c)] = D.tb[c];
+  const names = [...new Set(SUBJECT_CODES.map(c => REGIONS[c]))];
+  if (views["Регион не указан"] || sum["Регион не указан"]) names.push("Регион не указан");
+  const rows = names.map(n => ({ id: n, name: n, tb: tbOf[n] || "—", views: views[n] || 0, students: noStu ? null : (stu[n] || 0), sum: sum[n] || 0 }));
+  const q = ($("sberSearch").value || "").trim().toLowerCase(), match = r => !q || r.name.toLowerCase().includes(q);
+  const tot = rows.reduce((a, r) => ({ views: a.views + r.views, students: a.students + (r.students || 0), sum: a.sum + r.sum }), { views: 0, students: 0, sum: 0 });
+  const stuCell = v => v == null ? "<span class='na2'>—</span>" : fmt(v), rubCell = v => v ? "≈ " + rub(v) : "<span class='na2'>—</span>";
+  const per = sber.month === "all" ? "за всё время" : "за " + MONTHS_N[+sber.month.slice(5) - 1].toLowerCase();
+  $("sberTitle").textContent = "По ГОСБ " + per;
+  $("sberInfo").innerHTML = "<p><b>Просмотры</b> — пары «ученик — урок», как на остальных вкладках (с сентября).</p>" +
+    "<p><b>Ученики</b> — новые ученики по дате первого входа, с " + longDate(LIVE_START) + "; за сентябрь учеников не считали.</p>" +
+    "<p><b>Примерная сумма выплаты</b> — наш расчёт, как на вкладке «Биллинг»: " + rub(P["1-6"]) + " за урок 1–6 классов и " + rub(P["7-11"]) + " за урок 7–11 классов; до ноября — по старым правилам, с ноября — по новым (от 30% длительности урока до нормы СанПиН, баллов больше 30). Сентябрь — оценка по доле попадания в биллинг за октябрь. Окончательно засчитывает «Моя школа».</p>" +
+    "<p><b>ГОСБ</b> — территориальный банк Сбера по файлу «ТБ_Госбы_Сбер»; нажмите на строку банка, чтобы увидеть его регионы. Московская область пока одной строкой.</p>";
+  const foot = "<tr><td class='name'>Итого</td><td class='r'>" + names.length + "</td><td class='r'>" + fmt(tot.views) + "</td><td class='r'>" + (noStu ? "—" : fmt(tot.students)) + "</td><td class='r'>" + rubCell(tot.sum) + "</td></tr>";
+  // по ГОСБ: строка банка, по нажатию — его регионы
+  const banks = {};
+  for (const r of rows) { const b = banks[r.tb] || (banks[r.tb] = { id: r.tb, name: r.tb === "—" ? "Без ГОСБ" : r.tb, full: r.tb === "—" ? "" : (D.tbNames[r.tb] || ""), regions: [], views: 0, students: noStu ? null : 0, sum: 0 });
+    b.regions.push(r); b.views += r.views; if (!noStu) b.students += r.students || 0; b.sum += r.sum; }
+  const st = sber.st, cols = [["name", "ГОСБ"], ["n", "Регионов"], ["views", "Просмотры"], ["students", "Ученики"], ["sum", "Примерная сумма выплаты"]];
+  const cmp = (a, b) => st.sort === "name" ? String(a.name).localeCompare(String(b.name), "ru") * st.dir : st.sort === "n" ? (a.regions.length - b.regions.length) * st.dir || b.sum - a.sum : ((a[st.sort] ?? -1) - (b[st.sort] ?? -1)) * st.dir || b.views - a.views;
+  const cmpR = (a, b) => st.sort === "name" || st.sort === "n" ? a.name.localeCompare(b.name, "ru") : ((a[st.sort] ?? -1) - (b[st.sort] ?? -1)) * st.dir || b.views - a.views;
+  const list = Object.values(banks).map(b => ({ ...b, shown: b.regions.filter(match) })).filter(b => b.shown.length).sort((a, b) => (a.id === "—") - (b.id === "—") || cmp(a, b));
+  let h = "<table class='sortable'><thead><tr>" + cols.map(([k, l]) => "<th" + (k === "name" ? "" : " class='r'") + "><button type='button' data-k='" + k + "'" + (k === st.sort ? " aria-sort='" + (st.dir < 0 ? "descending" : "ascending") + "'" : "") + ">" + l + "</button></th>").join("") + "</tr></thead><tbody>";
+  for (const b of list) {
+    const open = !!q || sber.open.has(b.id);
+    h += "<tr class='tb click' data-tb='" + esc(b.id) + "' tabindex='0' aria-expanded='" + open + "'><td class='name'><span class='car'>›</span>" + esc(b.name) + (b.full ? "<span class='tbn'>" + esc(b.full) + "</span>" : "") + "</td><td class='r'>" + b.regions.length + "</td><td class='r'>" + fmt(b.views) + "</td><td class='r'>" + stuCell(b.students) + "</td><td class='r'>" + rubCell(b.sum) + "</td></tr>";
+    if (open) h += b.shown.slice().sort(cmpR).map(r => "<tr class='sub" + (!r.views && !r.sum ? " zero" : "") + "'><td class='name'>" + esc(r.name) + "</td><td></td><td class='r'>" + fmt(r.views) + "</td><td class='r'>" + stuCell(r.students) + "</td><td class='r'>" + rubCell(r.sum) + "</td></tr>").join("");
+  }
+  if (!list.length) h += "<tr><td class='na' colspan='5'>Ничего не найдено</td></tr>";
+  h += "</tbody><tfoot>" + foot + "</tfoot></table>";
+  const el = $("sberTable"); el.innerHTML = h;
+  el.querySelectorAll("th button").forEach(b => b.onclick = () => { const k = b.dataset.k; if (st.sort === k) st.dir = -st.dir; else { st.sort = k; st.dir = k === "name" ? 1 : -1; } renderSber(); });
+  el.querySelectorAll("tr.tb").forEach(tr => { const t = () => { const id = tr.dataset.tb; if (sber.open.has(id)) sber.open.delete(id); else sber.open.add(id); renderSber(); };
+    tr.onclick = t; tr.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); t(); } }; });
+}
+$("sberForm").addEventListener("submit", e => { e.preventDefault(); const v = $("sberPass").value; if (v) fetchSber(v); });
+$("sberMonths").addEventListener("click", e => { const b = e.target.closest("button[data-m]"); if (!b || !sber.data) return; sber.month = b.dataset.m; renderSber(); });
+$("sberSearch").addEventListener("input", () => { if (sber.data && X) renderSber(); });
+
+const TABS = ["overview", "regions", "courses", "billing", "sber"];
 function readTab() { const h = (location.hash || "").replace("#", ""); return TABS.includes(h) ? h : "overview"; }
 function render() {
   tab = readTab();
@@ -1584,7 +1716,7 @@ function render() {
   const L = X.days[X.latest];
   $("coverage").hidden = true; // строка «Учёт с … по …» больше не показывается; остаётся только для загрузки и ошибок
   $("updData").textContent = "Данные получены " + longDate(X.latest) + " в " + L.lastAt + " мск";
-  ({ overview: renderOverview, regions: renderRegions, courses: renderCourses, billing: renderBilling })[tab]();
+  ({ overview: renderOverview, regions: renderRegions, courses: renderCourses, billing: renderBilling, sber: renderSber })[tab]();
 }
 window.addEventListener("hashchange", () => { render(); window.scrollTo(0, 0); });
 let rz, lastW = window.innerWidth; window.addEventListener("resize", () => { if (window.innerWidth === lastW) return; lastW = window.innerWidth; clearTimeout(rz); rz = setTimeout(render, 150); });
