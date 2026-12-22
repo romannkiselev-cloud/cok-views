@@ -306,7 +306,7 @@ function build_(budgetMs) {
     if (state.processed[id] === upd) continue;
     if (Date.now() - started > budgetMs) { pending++; continue; }
     try {
-      const rows = isSheet ? readGoogleSheet_(id) : /\.csv$/i.test(name) ? Utilities.parseCsv(f.getBlob().getDataAsString('UTF-8')) : readXlsx_(f.getBlob());
+      const rows = isSheet ? readGoogleSheet_(id) : /\.csv$/i.test(name) ? Utilities.parseCsv(f.getBlob().getDataAsString('UTF-8')) : (f.getSize() > XLSX_PARTS_FROM ? readXlsxParts_(id, f.getSize()) : readXlsx_(f.getBlob()));
       const agg = aggregate_(rows, catalogLessons_(), state.durations || {});
       mergeDays_(state.days, agg.days);
       Object.keys(agg.schoolInfo).forEach(function (k) { state.schoolInfo[k] = agg.schoolInfo[k]; });
@@ -748,8 +748,9 @@ function readGoogleSheet_(id) {
   });
 }
 
-function readXlsx_(blob) {
-  const entries = unzipEntries_(blob);
+function readXlsx_(blob) { return readXlsxEntries_(unzipEntries_(blob)); }
+
+function readXlsxEntries_(entries) {
   const sheetNames = entries.map(function (e) { return e.name; }).filter(function (n) { return /^xl\/worksheets\/sheet\d+\.xml$/.test(n); });
   if (!sheetNames.length) throw new Error('Не похоже на файл Excel');
   sheetNames.sort(function (a, b) { return parseInt(a.replace(/\D/g, ''), 10) - parseInt(b.replace(/\D/g, ''), 10); });
@@ -759,11 +760,85 @@ function readXlsx_(blob) {
   // Небольшие листы — проверенным способом (Utilities.ungzip). Большие (склеенная выгрузка с 16.11 —
   // около 150 МБ текста) так не распаковать: у Apps Script лимит 50 МБ на blob. Их распаковываем сами
   // кусками по 1 МБ и сразу разбираем строки, не держа весь текст листа в памяти.
-  if (sheet.usize <= XLSX_STREAM_FROM) return parseSheetXml_(sheet.text(), sst);
+  if (!sheet.parts && sheet.usize <= XLSX_STREAM_FROM) return parseSheetXml_(sheet.text(), sst);
   return readSheetStream_(sheet, sst);
 }
 
 const XLSX_STREAM_FROM = 30 * 1024 * 1024; // с какого размера листа (байт без сжатия) читаем его кусками
+const XLSX_PARTS_FROM = 40 * 1024 * 1024;  // с какого размера самого файла скачиваем его с Диска частями
+const XLSX_PART = 16 * 1024 * 1024;        // размер одной части
+// Колонки выгрузки, которые в подсчёте не участвуют: в памяти их не держим
+const UNUSED_COLS = ['provider', 'oktmo', 'kid', 'role', 'sectionproviderid', 'themeproviderid'];
+
+/**
+ * Файлы больше 50 МБ Apps Script целиком открыть не может (выгрузка доросла до этого 22.12.2026), поэтому
+ * скачиваем их через Drive API частями: сначала конец файла с оглавлением архива, потом лист — кусок за куском,
+ * сразу распаковывая и разбирая. Нужен включённый в редакторе сервис «Drive API».
+ */
+function readXlsxParts_(id, size) {
+  const get = function (from, len) { return driveBytes_(id, from, Math.min(size, from + len) - 1); };
+  const tailAt = Math.max(0, size - 65557), tail = get(tailAt, size - tailAt);
+  const u16 = function (b, i) { return b[i] | (b[i + 1] << 8); };
+  const u32 = function (b, i) { return (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0; };
+  let e = tail.length - 22;
+  while (e >= 0 && u32(tail, e) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('Файл повреждён или это не xlsx: не найдено оглавление архива');
+  const count = u16(tail, e + 10), dirSize = u32(tail, e + 12), dirAt = u32(tail, e + 16);
+  const dir = dirAt >= tailAt ? tail.subarray(dirAt - tailAt) : get(dirAt, dirSize);
+  const entries = [];
+  for (let k = 0, p = 0; k < count; k++) {
+    if (u32(dir, p) !== 0x02014b50) throw new Error('Файл повреждён: ошибка в оглавлении архива');
+    const nl = u16(dir, p + 28);
+    entries.push(partEntry_(utf8Decoder_()(dir.subarray(p + 46, p + 46 + nl), true), u16(dir, p + 10), u32(dir, p + 20), u32(dir, p + 24), u32(dir, p + 42)));
+    p += 46 + nl + u16(dir, p + 30) + u16(dir, p + 32);
+  }
+  return readXlsxEntries_(entries);
+
+  function partEntry_(name, method, csize, usize, local) {
+    const parts = function () { // функция, отдающая сжатые данные кусок за куском, в конце — null
+      const h = get(local, 30);
+      let at = local + 30 + u16(h, 26) + u16(h, 28);
+      const end = at + csize;
+      return function () { if (at >= end) return null; const b = get(at, Math.min(XLSX_PART, end - at)); at += b.length; return b; };
+    };
+    return {
+      name: name, method: method, usize: usize, parts: parts,
+      text: function () { let out = ''; const dec = utf8Decoder_(); unpackParts_(method, parts(), function (b) { out += dec(b, false); }); return out; }
+    };
+  }
+}
+
+/** Распаковывает данные, приходящие кусками из next(), и отдаёт их в onChunk. */
+function unpackParts_(method, next, onChunk) {
+  if (method === 8) { inflateRaw_(next, onChunk); return; }
+  if (method !== 0) throw new Error('Неизвестный способ сжатия в xlsx: ' + method);
+  for (let b = next(); b; b = next()) for (let i = 0; i < b.length; i += 1 << 20) onChunk(b.subarray(i, i + (1 << 20)));
+}
+
+/** Байты файла с Диска с from по to включительно (Uint8Array). При сбое сети пробует ещё два раза. */
+function driveBytes_(id, from, to) {
+  let msg = '';
+  for (let k = 0; k < 3; k++) {
+    if (k) Utilities.sleep(2000 * k);
+    let res;
+    try {
+      res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + id + '?alt=media&supportsAllDrives=true', {
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), Range: 'bytes=' + from + '-' + to }, muteHttpExceptions: true });
+    } catch (err) { msg = String((err && err.message) || err); continue; }
+    const code = res.getResponseCode();
+    if (code === 206 || code === 200) {
+      const b = res.getContent();
+      if (b.length === to - from + 1) return Uint8Array.from(b); // байты со знаком сами приводятся к 0–255
+      msg = 'пришло ' + b.length + ' байт вместо ' + (to - from + 1);
+      continue;
+    }
+    const body = res.getContentText().slice(0, 600);
+    if (code === 403 && /accessNotConfigured|SERVICE_DISABLED|has not been used/i.test(body)) throw new Error('в редакторе скрипта не включён сервис Drive API (слева «Сервисы» → «+» → Drive API → «Добавить»)');
+    msg = 'Диск ответил ошибкой ' + code;
+    if (code < 500 && code !== 429 && code !== 403) break;
+  }
+  throw new Error('не удалось скачать файл с Диска по частям: ' + msg);
+}
 
 /**
  * Потоковое чтение листа. Чтобы не тратить память на строки, которые всё равно не нужны,
@@ -771,21 +846,47 @@ const XLSX_STREAM_FROM = 30 * 1024 * 1024; // с какого размера л�
  * выгрузке две трети строк — активность на Фоксфорде без токена «Моей школы».
  */
 function readSheetStream_(entry, sst) {
-  const rows = [];
-  let cT = -1, text = '';
+  const rows = [], pool = new Map();
+  let cT = -1, text = '', skip = [], refT = '';
+  // Строки без токена узнаём по пустой ячейке created_at (<c r="F2" …></c>) ещё до разбора: их почти половина
+  const noToken = function (x) {
+    if (!refT) return false;
+    const i = x.indexOf(refT);
+    if (i < 0) return false;
+    const j = x.indexOf('>', i);
+    return x[j - 1] === '/' || x.startsWith('</c>', j + 1) || x.startsWith('<is><t></t></is>', j + 1);
+  };
+  // Строка, вырезанная из большого текста, держит в памяти весь этот текст: копируем её, а повторы храним один раз
+  const own = function (v) {
+    if (typeof v !== 'string') return v;
+    let o = pool.get(v);
+    if (o === undefined) { o = v.length < 13 ? v : (' ' + v).slice(1); pool.set(o, o); }
+    return o;
+  };
   const keep = function (row) {
-    if (!rows.length) { cT = row.map(normKey_).indexOf('createdat'); rows.push(row); return; }
-    if (cT < 0 || (row[cT] != null && row[cT] !== '')) rows.push(row);
+    if (!rows.length) {
+      const head = row.map(normKey_);
+      cT = head.indexOf('createdat');
+      if (cT >= 0 && cT < 26) refT = '<c r="' + String.fromCharCode(65 + cT);
+      head.forEach(function (h, i) { if (UNUSED_COLS.indexOf(h) >= 0) skip.push(i); });
+      rows.push(row.map(own));
+      return;
+    }
+    if (cT >= 0 && (row[cT] == null || row[cT] === '')) return;
+    for (let i = 0; i < skip.length; i++) row[skip[i]] = null;
+    for (let i = 0; i < row.length; i++) row[i] = own(row[i]);
+    rows.push(row);
   };
   const dec = utf8Decoder_();
   const feed = function (bytes, last) {
     text += dec(bytes, last);
     const e = text.lastIndexOf('</row>');
     if (e < 0) return;
-    parseRows_(text.slice(0, e + 6), sst, keep);
+    parseRows_(text.slice(0, e + 6), sst, keep, noToken);
     text = text.slice(e + 6);
   };
-  if (entry.method === 0) feed(entry.raw(), true);
+  if (entry.parts) { unpackParts_(entry.method, entry.parts(), function (chunk) { feed(chunk, false); }); feed(new Uint8Array(0), true); }
+  else if (entry.method === 0) feed(entry.raw(), true);
   else if (entry.method === 8) { inflateRaw_(entry.raw(), function (chunk) { feed(chunk, false); }); feed(new Uint8Array(0), true); }
   else throw new Error('Неизвестный способ сжатия в xlsx: ' + entry.method);
   return rows;
@@ -825,8 +926,19 @@ function utf8Decoder_() {
 /**
  * Распаковка deflate (RFC 1951) кусками: onChunk получает очередные ≤ 1 МБ распакованных байт
  * (Uint8Array; использовать сразу, буфер потом перезаписывается).
+ * src — сжатые данные целиком (Uint8Array) или функция, отдающая их кусками (в конце — null).
  */
-function inflateRaw_(inp, onChunk) {
+function inflateRaw_(src, onChunk) {
+  const more = typeof src === 'function' ? src : function () { return null; };
+  let inp = typeof src === 'function' ? (src() || new Uint8Array(0)) : src, pad = 0;
+  const byte = function () {
+    while (ip >= inp.length) {
+      const b = more();
+      if (!b) { if (++pad > 8) throw new Error('Файл повреждён: сжатые данные xlsx обрываются'); return 0; }
+      inp = b; ip = 0;
+    }
+    return inp[ip++];
+  };
   const W = 32768, CH = 1 << 20, buf = new Uint8Array(W + CH);
   let op = 0, from = 0, ip = 0, bb = 0, bc = 0;
   const flush = function () {
@@ -834,7 +946,7 @@ function inflateRaw_(inp, onChunk) {
     if (op > W) { buf.copyWithin(0, op - W, op); op = W; }
     from = op;
   };
-  const need = function (n) { while (bc < n) { bb |= (ip < inp.length ? inp[ip] : 0) << bc; ip++; bc += 8; } };
+  const need = function (n) { while (bc < n) { bb |= (ip < inp.length ? inp[ip++] : byte()) << bc; bc += 8; } };
   const bits = function (n) { if (!n) return 0; need(n); const v = bb & ((1 << n) - 1); bb >>>= n; bc -= n; return v; };
   const build = function (lens, n) {
     let max = 0;
@@ -875,7 +987,7 @@ function inflateRaw_(inp, onChunk) {
       const len = bits(16); bits(16);
       for (let k = 0; k < len; k++) {
         let v;
-        if (bc >= 8) v = bits(8); else v = inp[ip++];
+        if (bc >= 8) v = bits(8); else v = byte();
         buf[op++] = v; if (op === buf.length) flush();
       }
       continue;
@@ -1002,11 +1114,12 @@ function parseSheetXml_(xml, sst) {
 }
 
 /** Разбирает строки листа из куска XML (кусок должен заканчиваться на </row>) и отдаёт их по одной. */
-function parseRows_(xml, sst, onRow) {
+function parseRows_(xml, sst, onRow, skipRow) { // skipRow — необязательная проверка: строку с таким XML не разбирать
   const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
   const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
   let rm;
   while ((rm = rowRe.exec(xml))) {
+    if (skipRow && skipRow(rm[1])) continue;
     const row = [];
     let cm, auto = 0;
     cellRe.lastIndex = 0;
